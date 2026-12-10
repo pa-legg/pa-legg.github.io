@@ -416,7 +416,7 @@
       <button type="button" class="ghost" id="btn-add">Add session</button>
       <button type="button" class="ghost" id="btn-download">Download JSON</button>
       <label class="export-day" for="export-day">Day
-        <select id="export-day" disabled>
+        <select id="export-day" disabled aria-label="Day to download as an image">
           <option>Monday</option>
           <option>Tuesday</option>
           <option>Wednesday</option>
@@ -424,8 +424,8 @@
           <option>Friday</option>
         </select>
       </label>
-      <button type="button" class="ghost" id="btn-export-day" disabled title="Download a PNG of the selected day, laid out for a slide or display board">Export this day</button>
-      <button type="button" class="ghost" id="btn-export-all" disabled title="Download one PNG for each weekday">Export all days</button>
+      <button type="button" class="ghost" id="btn-export-day" disabled title="Download a PNG of the selected day, laid out for a slide or display board">Download day</button>
+      <button type="button" class="ghost" id="btn-export-all" disabled title="Download one PNG for each weekday">Download all days</button>
       <button type="button" class="ghost" id="btn-print">Print</button>
     </div>
   </header>
