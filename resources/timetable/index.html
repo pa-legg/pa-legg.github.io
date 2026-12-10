@@ -69,30 +69,42 @@
       color: #fff;
       border-color: rgba(255,255,255,0.35);
     }
-    button:disabled, .export-day select:disabled {
+    button:disabled {
       opacity: 0.45;
       cursor: not-allowed;
       filter: none;
     }
-    .export-day {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-      color: #fff;
-      font-size: 0.85rem;
+    .download-wrap { position: relative; }
+    .download-pop {
+      position: absolute;
+      top: calc(100% + 0.4rem);
+      right: 0;
+      z-index: 40;
+      min-width: 10.5rem;
+      padding: 0.4rem;
+      background: #fff;
+      color: var(--navy);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
     }
-    .export-day select {
-      font: inherit;
-      font-size: 0.85rem;
-      color: #fff;
-      color-scheme: dark;
-      background: rgba(255,255,255,0.08);
-      border: 1px solid rgba(255,255,255,0.35);
-      border-radius: 6px;
-      padding: 0.35rem 0.4rem;
-      cursor: pointer;
+    .download-pop p {
+      margin: 0.15rem 0.45rem 0.3rem;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
     }
-    .export-day select option { color: var(--navy); background: #fff; }
+    .download-pop button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: #fff;
+      color: var(--navy);
+      border-color: transparent;
+      padding: 0.35rem 0.5rem;
+    }
+    .download-pop button:hover { background: #f3f7fa; }
     button.secondary {
       background: var(--card);
       color: var(--navy);
@@ -415,17 +427,17 @@
       <label class="file-btn">Open JSON<input type="file" id="file-input" accept="application/json,.json"></label>
       <button type="button" class="ghost" id="btn-add">Add session</button>
       <button type="button" class="ghost" id="btn-download">Download JSON</button>
-      <label class="export-day" for="export-day">Day
-        <select id="export-day" disabled aria-label="Day to download as an image">
-          <option>Monday</option>
-          <option>Tuesday</option>
-          <option>Wednesday</option>
-          <option>Thursday</option>
-          <option>Friday</option>
-        </select>
-      </label>
-      <button type="button" class="ghost" id="btn-export-day" disabled title="Download a PNG of the selected day, laid out for a slide or display board">Download day</button>
-      <button type="button" class="ghost" id="btn-export-all" disabled title="Download one PNG for each weekday">Download all days</button>
+      <div class="download-wrap" id="download-wrap">
+        <button type="button" class="ghost" id="btn-download-image" disabled aria-haspopup="dialog" aria-expanded="false" aria-controls="download-pop" title="Download a PNG of one day, laid out for a slide or display board">Download</button>
+        <div class="download-pop" id="download-pop" hidden role="dialog" aria-label="Which day?">
+          <p>Which day?</p>
+          <button type="button" data-download-day="Monday">Monday</button>
+          <button type="button" data-download-day="Tuesday">Tuesday</button>
+          <button type="button" data-download-day="Wednesday">Wednesday</button>
+          <button type="button" data-download-day="Thursday">Thursday</button>
+          <button type="button" data-download-day="Friday">Friday</button>
+        </div>
+      </div>
       <button type="button" class="ghost" id="btn-print">Print</button>
     </div>
   </header>
@@ -521,9 +533,9 @@
       roleFilters: document.getElementById("role-filters"),
       staffFilters: document.getElementById("staff-filters"),
       fileInput: document.getElementById("file-input"),
-      exportDay: document.getElementById("export-day"),
-      exportOne: document.getElementById("btn-export-day"),
-      exportAll: document.getElementById("btn-export-all"),
+      downloadImage: document.getElementById("btn-download-image"),
+      downloadWrap: document.getElementById("download-wrap"),
+      downloadPop: document.getElementById("download-pop"),
     };
 
     let data = null;
@@ -1106,14 +1118,16 @@
       setStatus("Loaded " + (sourceLabel || "timetable") + ".");
       renderAll();
       setExportEnabled(true);
-      const today = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date().getDay()];
-      if (DAYS.includes(today)) els.exportDay.value = today;
     }
 
     function setExportEnabled(on) {
-      els.exportDay.disabled = !on;
-      els.exportOne.disabled = !on;
-      els.exportAll.disabled = !on;
+      els.downloadImage.disabled = !on;
+      if (!on) setDownloadMenu(false);
+    }
+
+    function setDownloadMenu(open) {
+      els.downloadPop.hidden = !open;
+      els.downloadImage.setAttribute("aria-expanded", open ? "true" : "false");
     }
 
     async function tryFetchJson() {
@@ -1667,26 +1681,19 @@
       return canvas;
     }
 
-    function exportDays(days) {
-      if (!data) return;
+    function exportDay(day) {
+      if (!data || !DAYS.includes(day)) return;
       const ygs = data.yearGroups.filter((y) => filters.yearGroups.has(y.id));
       if (!ygs.length) {
-        setStatus("Turn on at least one year group before exporting a day image.", true);
+        setStatus("Turn on at least one year group before downloading a day image.", true);
         return;
       }
       try {
-        const names = [];
-        days.forEach((day) => {
-          const canvas = renderDayCanvas(day);
-          const filename = dayImageFilename(day);
-          downloadCanvas(canvas, filename);
-          names.push(filename);
-        });
-        setStatus(names.length === 1
-          ? "Downloaded " + names[0] + "."
-          : "Downloaded " + names.length + " day images: " + names.join(", ") + ".");
+        const filename = dayImageFilename(day);
+        downloadCanvas(renderDayCanvas(day), filename);
+        setStatus("Downloaded " + filename + ".");
       } catch (err) {
-        setStatus("Could not export the day image: " + err.message, true);
+        setStatus("Could not download the day image: " + err.message, true);
       }
     }
 
@@ -1697,8 +1704,23 @@
     });
     document.getElementById("btn-download").addEventListener("click", downloadJson);
     document.getElementById("btn-print").addEventListener("click", () => window.print());
-    els.exportOne.addEventListener("click", () => exportDays([els.exportDay.value]));
-    els.exportAll.addEventListener("click", () => exportDays(DAYS.slice()));
+    els.downloadImage.addEventListener("click", () => {
+      if (els.downloadImage.disabled) return;
+      setDownloadMenu(els.downloadPop.hidden);
+    });
+    els.downloadPop.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-download-day]");
+      if (!btn) return;
+      const day = btn.dataset.downloadDay;
+      setDownloadMenu(false);
+      exportDay(day);
+    });
+    document.addEventListener("click", (e) => {
+      if (!els.downloadWrap.contains(e.target)) setDownloadMenu(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") setDownloadMenu(false);
+    });
     document.getElementById("btn-add").addEventListener("click", addSession);
 
     ["dragenter", "dragover"].forEach((ev) => {
