@@ -69,6 +69,30 @@
       color: #fff;
       border-color: rgba(255,255,255,0.35);
     }
+    button:disabled, .export-day select:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      filter: none;
+    }
+    .export-day {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      color: #fff;
+      font-size: 0.85rem;
+    }
+    .export-day select {
+      font: inherit;
+      font-size: 0.85rem;
+      color: #fff;
+      color-scheme: dark;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.35);
+      border-radius: 6px;
+      padding: 0.35rem 0.4rem;
+      cursor: pointer;
+    }
+    .export-day select option { color: var(--navy); background: #fff; }
     button.secondary {
       background: var(--card);
       color: var(--navy);
@@ -391,6 +415,17 @@
       <label class="file-btn">Open JSON<input type="file" id="file-input" accept="application/json,.json"></label>
       <button type="button" class="ghost" id="btn-add">Add session</button>
       <button type="button" class="ghost" id="btn-download">Download JSON</button>
+      <label class="export-day" for="export-day">Day
+        <select id="export-day" disabled aria-label="Day to download as an image">
+          <option>Monday</option>
+          <option>Tuesday</option>
+          <option>Wednesday</option>
+          <option>Thursday</option>
+          <option>Friday</option>
+        </select>
+      </label>
+      <button type="button" class="ghost" id="btn-export-day" disabled title="Download a PNG of the selected day, laid out for a slide or display board">Download day</button>
+      <button type="button" class="ghost" id="btn-export-all" disabled title="Download one PNG for each weekday">Download all days</button>
       <button type="button" class="ghost" id="btn-print">Print</button>
     </div>
   </header>
@@ -486,6 +521,9 @@
       roleFilters: document.getElementById("role-filters"),
       staffFilters: document.getElementById("staff-filters"),
       fileInput: document.getElementById("file-input"),
+      exportDay: document.getElementById("export-day"),
+      exportOne: document.getElementById("btn-export-day"),
+      exportAll: document.getElementById("btn-export-all"),
     };
 
     let data = null;
@@ -1067,6 +1105,15 @@
       els.dropzone.hidden = true;
       setStatus("Loaded " + (sourceLabel || "timetable") + ".");
       renderAll();
+      setExportEnabled(true);
+      const today = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date().getDay()];
+      if (DAYS.includes(today)) els.exportDay.value = today;
+    }
+
+    function setExportEnabled(on) {
+      els.exportDay.disabled = !on;
+      els.exportOne.disabled = !on;
+      els.exportAll.disabled = !on;
     }
 
     async function tryFetchJson() {
@@ -1167,6 +1214,482 @@
       renderAll();
     }
 
+    const EXPORT_FONT = '"Segoe UI", "Helvetica Neue", Calibri, Arial, sans-serif';
+    const EXPORT_SCALE = 2;
+
+    function cssVar(name, fallback) {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return v || fallback;
+    }
+
+    function setExportFont(ctx, weight, sizePx) {
+      ctx.font = weight + " " + sizePx + "px " + EXPORT_FONT;
+    }
+
+    function wrapLines(ctx, text, maxWidth) {
+      const words = String(text || "").split(/\s+/).filter(Boolean);
+      const lines = [];
+      let line = "";
+      const flush = () => {
+        if (line) {
+          lines.push(line);
+          line = "";
+        }
+      };
+      words.forEach((word) => {
+        const test = line ? line + " " + word : word;
+        if (ctx.measureText(test).width <= maxWidth) {
+          line = test;
+          return;
+        }
+        flush();
+        if (ctx.measureText(word).width <= maxWidth) {
+          line = word;
+          return;
+        }
+        let chunk = "";
+        for (const ch of word) {
+          if (ctx.measureText(chunk + ch).width <= maxWidth) chunk += ch;
+          else {
+            if (chunk) lines.push(chunk);
+            chunk = ch;
+          }
+        }
+        line = chunk;
+      });
+      flush();
+      return lines;
+    }
+
+    function ellipsize(ctx, text, maxWidth) {
+      const raw = String(text || "");
+      if (ctx.measureText(raw).width <= maxWidth) return raw;
+      let t = raw;
+      while (t.length > 1 && ctx.measureText(t + "…").width > maxWidth) t = t.slice(0, -1);
+      return t.replace(/[\s,;:-]+$/, "") + "…";
+    }
+
+    function roundedRectPath(ctx, x, y, w, h, r) {
+      const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    }
+
+    function fillBlocked(ctx, x, y, w, h) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+      ctx.fillStyle = "#f3f4f6";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = "#e3e7ec";
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      const step = 16;
+      for (let d = -h; d < w + h; d += step) {
+        ctx.moveTo(x + d, y);
+        ctx.lineTo(x + d - h, y + h);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function filtersNarrowed() {
+      if (!data) return false;
+      const years = data.yearGroups.map((y) => y.id);
+      const staffIds = data.staff.map((s) => s.id);
+      if (filters.yearGroups.size !== years.length || years.some((id) => !filters.yearGroups.has(id))) return true;
+      if (TYPE_ORDER.some((t) => !filters.types.has(t))) return true;
+      if (["TB1", "TB2", "unset"].some((t) => !filters.teachingBlocks.has(t))) return true;
+      if (!filters.roleLeader || !filters.roleSupport || !filters.unassigned) return true;
+      if (filters.staff.size !== staffIds.length || staffIds.some((id) => !filters.staff.has(id))) return true;
+      return false;
+    }
+
+    function dayImageFilename(day) {
+      const title = slugify((data.meta && data.meta.title) || "timetable");
+      const year = data.meta && data.meta.academicYear ? slugify(String(data.meta.academicYear)) : "";
+      return [title, year, String(day).toLowerCase()].filter(Boolean).join("-") + ".png";
+    }
+
+    function downloadCanvas(canvas, filename) {
+      const url = canvas.toDataURL("image/png");
+      const bin = atob(url.slice(url.indexOf(",") + 1));
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      const blobUrl = URL.createObjectURL(new Blob([arr], { type: "image/png" }));
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+    }
+
+    function dayBoardMetrics(day) {
+      const ygs = data.yearGroups.filter((y) => filters.yearGroups.has(y.id));
+      const visible = data.sessions.filter((s) => s.day === day && isVisible(s));
+      const lanesByYg = {};
+      const maxLanes = {};
+      ygs.forEach((y) => {
+        const assigned = assignLanes(visible.filter((s) => s.yearGroup === y.id));
+        lanesByYg[y.id] = assigned;
+        maxLanes[y.id] = assigned.n;
+      });
+      const totalLanes = ygs.reduce((n, y) => n + maxLanes[y.id], 0) || 1;
+      const dayCol = 68;
+      const timeCol = 86;
+      const margin = 20;
+      const headerH = 100;
+      const legendH = 48;
+      const colHeadH = 48;
+      const rowH = 108;
+      const minLane = 220;
+      const baseWidth = 1920;
+      const fixed = margin * 2 + dayCol + timeCol;
+      let width = baseWidth;
+      if ((baseWidth - fixed) / totalLanes < minLane) {
+        width = Math.ceil(fixed + minLane * totalLanes);
+      }
+      const laneW = (width - fixed) / totalLanes;
+      const height = headerH + legendH + margin + colHeadH + HOURS.length * rowH + margin;
+      const groups = [];
+      let x = margin + dayCol + timeCol;
+      ygs.forEach((y) => {
+        const w = laneW * maxLanes[y.id];
+        groups.push({ year: y, x, w, lanes: maxLanes[y.id] });
+        x += w;
+      });
+      return {
+        day, ygs, visible, lanesByYg, width, height, laneW,
+        dayCol, timeCol, margin, headerH, legendH, colHeadH, rowH, groups,
+        gridX: margin,
+        gridY: headerH + legendH + margin,
+        gridW: width - margin * 2,
+        gridH: colHeadH + HOURS.length * rowH,
+      };
+    }
+
+    function drawPill(ctx, label, x, y, h, bg) {
+      setExportFont(ctx, 700, 11);
+      const padX = 5;
+      const text = String(label || "").toUpperCase();
+      const w = Math.ceil(ctx.measureText(text).width + padX * 2);
+      ctx.fillStyle = bg;
+      roundedRectPath(ctx, x, y, w, h, 3);
+      ctx.fill();
+      ctx.fillStyle = "#17202a";
+      const textY = y + (h - 11) / 2;
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      ctx.fillText(text, x + padX, textY);
+      return w;
+    }
+
+    function drawSessionCard(ctx, s, x, y, w, h) {
+      const type = TYPE_ORDER.includes(s.type) ? s.type : "other";
+      ctx.fillStyle = typeColour(type);
+      ctx.fillRect(x, y, w, h);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2));
+      ctx.clip();
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+
+      const padX = 8;
+      const padY = 7;
+      const innerLeft = x + padX;
+      const innerW = Math.max(20, w - padX * 2);
+      const bottom = y + h - 6;
+      let cy = y + padY;
+      const text = cssVar("--text", "#17202a");
+
+      const namePx = innerW < 190 ? 15 : 18;
+      const nameLH = Math.round(namePx * 1.25);
+      setExportFont(ctx, 700, namePx);
+      let nameLines = wrapLines(ctx, s.moduleName || "Untitled session", innerW);
+      const maxNameLines = h < 120 ? 2 : 3;
+      if (nameLines.length > maxNameLines) {
+        nameLines = nameLines.slice(0, maxNameLines);
+        nameLines[nameLines.length - 1] = ellipsize(ctx, nameLines[nameLines.length - 1], innerW);
+      }
+      ctx.fillStyle = text;
+      nameLines.forEach((line) => {
+        if (cy + nameLH > bottom) return;
+        ctx.fillText(line, innerLeft, cy);
+        cy += nameLH;
+      });
+
+      cy += 3;
+      const pillH = 16;
+      if (cy + pillH <= bottom) {
+        let px = innerLeft;
+        const typeLabel = TYPE_LABELS[s.type] || s.type || "Other";
+        px += drawPill(ctx, typeLabel, px, cy, pillH, "rgba(255,255,255,0.55)") + 4;
+        const tbText = tbBadgeText(s);
+        if (tbText && px < innerLeft + innerW - 28) {
+          px += drawPill(ctx, tbText, px, cy, pillH, "rgba(255,255,255,0.45)") + 6;
+        }
+        const when = s.startTime + "–" + s.endTime;
+        setExportFont(ctx, 600, 12);
+        if (px + ctx.measureText(when).width <= innerLeft + innerW) {
+          ctx.fillStyle = text;
+          ctx.fillText(when, px, cy + 2);
+        }
+        cy += pillH + 4;
+      }
+
+      const lead = leadersOf(s).map((id) => displayName(staffById(id)?.name || id, "short"));
+      const sup = supportOf(s).map((id) => displayName(staffById(id)?.name || id, "short"));
+      const rows = [];
+      if (lead.length) rows.push({ role: "ML", bg: "rgba(14,40,65,0.16)", names: lead.join(", ") });
+      if (sup.length) rows.push({ role: "S", bg: "rgba(255,255,255,0.62)", names: sup.join(", ") });
+      if (!rows.length) rows.push({ role: "", bg: "", names: "Unassigned" });
+
+      rows.forEach((row) => {
+        if (cy + 15 > bottom) return;
+        let textX = innerLeft;
+        if (row.role) {
+          textX += drawPill(ctx, row.role, innerLeft, cy, 15, row.bg) + 4;
+        }
+        setExportFont(ctx, row.role === "ML" ? 700 : 400, 13);
+        const staffW = Math.max(16, innerLeft + innerW - textX);
+        let lines = wrapLines(ctx, row.names, staffW);
+        const room = bottom - cy;
+        const maxLines = Math.max(1, Math.floor(room / 16));
+        if (lines.length > maxLines) {
+          lines = lines.slice(0, maxLines);
+          lines[lines.length - 1] = ellipsize(ctx, lines[lines.length - 1], staffW);
+        }
+        ctx.fillStyle = text;
+        lines.forEach((line) => {
+          if (cy + 15 > bottom) return;
+          ctx.fillText(line, textX, cy + 1);
+          cy += 16;
+        });
+        cy += 2;
+      });
+      ctx.restore();
+
+      ctx.strokeStyle = "rgba(14,40,65,0.18)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    }
+
+    function renderDayCanvas(day) {
+      const m = dayBoardMetrics(day);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(m.width * EXPORT_SCALE);
+      canvas.height = Math.round(m.height * EXPORT_SCALE);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(EXPORT_SCALE, EXPORT_SCALE);
+      ctx.fillStyle = cssVar("--bg", "#eef1f4");
+      ctx.fillRect(0, 0, m.width, m.height);
+
+      const navy = cssVar("--navy", "#0e2841");
+      const text = cssVar("--text", "#17202a");
+      const muted = cssVar("--muted", "#5c6b7a");
+      const line = cssVar("--line", "#d5dbe0");
+      ctx.fillStyle = navy;
+      ctx.fillRect(0, 0, m.width, m.headerH);
+      const title = (data.meta && data.meta.title) || "Timetable";
+      const year = (data.meta && data.meta.academicYear) || "";
+      const shown = m.visible.length;
+      const total = data.sessions.filter((s) => s.day === day).length;
+      const countLabel = (shown === total
+        ? shown + (shown === 1 ? " session" : " sessions")
+        : shown + " of " + total + " sessions") + (filtersNarrowed() ? " · filtered" : "");
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#ffffff";
+      setExportFont(ctx, 700, 28);
+      ctx.fillText(title, 28, 22);
+      setExportFont(ctx, 400, 16);
+      ctx.fillStyle = "#c9d6e0";
+      ctx.fillText(year, 28, 58);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#ffffff";
+      setExportFont(ctx, 700, 40);
+      ctx.fillText(day, m.width / 2, m.headerH / 2 + 2);
+
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      setExportFont(ctx, 600, 18);
+      ctx.fillStyle = "#c9d6e0";
+      ctx.fillText(countLabel, m.width - 28, m.headerH / 2);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+
+      ctx.fillStyle = "#f6f8fa";
+      ctx.fillRect(0, m.headerH, m.width, m.legendH);
+      let lx = 28;
+      const ly = m.headerH + (m.legendH - 16) / 2;
+      TYPE_ORDER.forEach((t) => {
+        ctx.fillStyle = typeColour(t);
+        ctx.fillRect(lx, ly, 16, 16);
+        ctx.strokeStyle = "rgba(0,0,0,0.15)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx + 0.5, ly + 0.5, 15, 15);
+        lx += 22;
+        ctx.fillStyle = muted;
+        setExportFont(ctx, 600, 15);
+        const label = TYPE_LABELS[t];
+        ctx.fillText(label, lx, ly);
+        lx += ctx.measureText(label).width + 18;
+      });
+      lx += 8;
+      const mlw = drawPill(ctx, "ML", lx, ly, 16, "rgba(14,40,65,0.16)");
+      lx += mlw + 6;
+      ctx.fillStyle = muted;
+      setExportFont(ctx, 600, 15);
+      ctx.fillText("Module leader", lx, ly);
+      lx += ctx.measureText("Module leader").width + 16;
+      const sw = drawPill(ctx, "S", lx, ly, 16, "rgba(255,255,255,0.9)");
+      ctx.strokeStyle = line;
+      ctx.strokeRect(lx + 0.5, ly + 0.5, sw - 1, 15);
+      lx += sw + 6;
+      ctx.fillStyle = muted;
+      ctx.fillText("Support staff", lx, ly);
+
+      ctx.save();
+      roundedRectPath(ctx, m.gridX, m.gridY, m.gridW, m.gridH, 10);
+      ctx.clip();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(m.gridX, m.gridY, m.gridW, m.gridH);
+
+      const bodyTop = m.gridY + m.colHeadH;
+      ctx.fillStyle = "#f6f8fa";
+      ctx.fillRect(m.gridX, m.gridY, m.gridW, m.colHeadH);
+      ctx.fillStyle = "#e8eef3";
+      ctx.fillRect(m.gridX, bodyTop, m.dayCol, m.gridH - m.colHeadH);
+      ctx.fillStyle = "#f7f9fb";
+      ctx.fillRect(m.gridX + m.dayCol, bodyTop, m.timeCol, m.gridH - m.colHeadH);
+
+      HOURS.forEach((hour, hi) => {
+        const rowY = bodyTop + hi * m.rowH;
+        m.groups.forEach((g) => {
+          const blocked = isBlocked(day, g.year.id, hi);
+          if (blocked) fillBlocked(ctx, g.x, rowY, g.w, m.rowH);
+          else {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(g.x, rowY, g.w, m.rowH);
+          }
+        });
+        ctx.strokeStyle = line;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hi === 0 ? m.gridX : m.gridX + m.dayCol, rowY);
+        ctx.lineTo(m.gridX + m.gridW, rowY);
+        ctx.stroke();
+        ctx.fillStyle = muted;
+        setExportFont(ctx, 600, 15);
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(hour.start, m.gridX + m.dayCol + m.timeCol - 10, rowY + m.rowH / 2);
+      });
+
+      ctx.strokeStyle = line;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      let vx = m.gridX + m.dayCol;
+      [m.timeCol].forEach(() => {
+        ctx.moveTo(vx, m.gridY);
+        ctx.lineTo(vx, m.gridY + m.gridH);
+        vx += m.timeCol;
+      });
+      m.groups.forEach((g) => {
+        ctx.moveTo(g.x, m.gridY);
+        ctx.lineTo(g.x, m.gridY + m.gridH);
+      });
+      ctx.moveTo(m.gridX + m.gridW, m.gridY);
+      ctx.lineTo(m.gridX + m.gridW, m.gridY + m.gridH);
+      ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = navy;
+      setExportFont(ctx, 700, 16);
+      ctx.fillText("Day", m.gridX + m.dayCol / 2, m.gridY + m.colHeadH / 2);
+      ctx.fillText("Time", m.gridX + m.dayCol + m.timeCol / 2, m.gridY + m.colHeadH / 2);
+      m.groups.forEach((g) => {
+        setExportFont(ctx, 700, 16);
+        const label = ellipsize(ctx, g.year.name, g.w - 12);
+        ctx.fillStyle = navy;
+        ctx.fillText(label, g.x + g.w / 2, m.gridY + m.colHeadH / 2);
+      });
+
+      ctx.save();
+      ctx.translate(m.gridX + m.dayCol / 2, bodyTop + (m.gridH - m.colHeadH) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = navy;
+      setExportFont(ctx, 700, 22);
+      if (ctx.letterSpacing !== undefined) ctx.letterSpacing = "0.08em";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(day.toUpperCase(), 0, 0);
+      if (ctx.letterSpacing !== undefined) ctx.letterSpacing = "0px";
+      ctx.restore();
+
+      m.groups.forEach((g) => {
+        const info = m.lanesByYg[g.year.id];
+        m.visible.filter((s) => s.yearGroup === g.year.id).forEach((s) => {
+          const start = hourIndex(s.startTime);
+          const end = hourIndex(s.endTime);
+          const row0 = Math.max(0, start);
+          const row1 = Math.min(HOURS.length, end);
+          if (row1 <= row0) return;
+          const lane = info.laneOf.get(s.id) || 0;
+          const span = info.n === 1 ? g.lanes : 1;
+          const laneIndex = info.n === 1 ? 0 : lane;
+          const sx = g.x + laneIndex * m.laneW;
+          const sw = span * m.laneW;
+          const sy = bodyTop + row0 * m.rowH;
+          const sh = (row1 - row0) * m.rowH;
+          const inset = 2;
+          drawSessionCard(ctx, s, sx + inset, sy + inset, sw - inset * 2, sh - inset * 2);
+        });
+      });
+      ctx.restore();
+
+      ctx.strokeStyle = line;
+      ctx.lineWidth = 1;
+      roundedRectPath(ctx, m.gridX + 0.5, m.gridY + 0.5, m.gridW - 1, m.gridH - 1, 10);
+      ctx.stroke();
+      return canvas;
+    }
+
+    function exportDays(days) {
+      if (!data) return;
+      const ygs = data.yearGroups.filter((y) => filters.yearGroups.has(y.id));
+      if (!ygs.length) {
+        setStatus("Turn on at least one year group before exporting a day image.", true);
+        return;
+      }
+      try {
+        const names = [];
+        days.forEach((day) => {
+          const canvas = renderDayCanvas(day);
+          const filename = dayImageFilename(day);
+          downloadCanvas(canvas, filename);
+          names.push(filename);
+        });
+        setStatus(names.length === 1
+          ? "Downloaded " + names[0] + "."
+          : "Downloaded " + names.length + " day images: " + names.join(", ") + ".");
+      } catch (err) {
+        setStatus("Could not export the day image: " + err.message, true);
+      }
+    }
+
     els.fileInput.addEventListener("change", (e) => {
       const f = e.target.files && e.target.files[0];
       if (f) readFile(f);
@@ -1174,6 +1697,8 @@
     });
     document.getElementById("btn-download").addEventListener("click", downloadJson);
     document.getElementById("btn-print").addEventListener("click", () => window.print());
+    els.exportOne.addEventListener("click", () => exportDays([els.exportDay.value]));
+    els.exportAll.addEventListener("click", () => exportDays(DAYS.slice()));
     document.getElementById("btn-add").addEventListener("click", addSession);
 
     ["dragenter", "dragover"].forEach((ev) => {
